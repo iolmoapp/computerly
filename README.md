@@ -1,0 +1,84 @@
+# Computerly
+
+Standalone, zero-runtime-dependency **Model Context Protocol (MCP)** server and native macOS Accessibility + ScreenCaptureKit helper (`Computerly.app`) for AI agent desktop and managed CDP browser automation.
+
+Works with any MCP-capable agent harness (Paseo, Pi, Claude Code, Codex, OpenCode, Antigravity, Gem CLI, Cursor, etc.) over standard stdio JSON-RPC.
+
+## Features
+
+- **Native macOS Helper (`~/Applications/Computerly.app`)**: Compiled locally from Swift (`dev.iolmoapp.computerly`), signed with a persistent local signing identity (`Computerly Local Signing`), and exposed over a local Unix domain socket (`~/Library/Caches/computerly/bridge.sock`).
+- **11 MCP Tools**:
+  - `find_roots` — list controllable windows, sheets, dialogs, popovers, menus, and browser pages (`@r` refs)
+  - `observe_ui` — capture a bounded semantic/visual/fused UI outline (`@e` refs + `stateId`)
+  - `search_ui` — search cached outlines by text, role, or capability
+  - `expand_ui` — expand a specific `@e` subtree
+  - `inspect_ui` — inspect exact attributes, frame, and capabilities of an `@e` node
+  - `act_ui` — execute checked clicks, presses, text entry, keystrokes, scrolls, drags, and mouse moves with optional `expect` post-conditions
+  - `read_text` — paginate long UI text (`@e`) or truncated output (`@o`)
+  - `wait_for` — wait for a UI element/condition to appear or disappear
+  - `launch_browser` / `navigate_browser` / `evaluate_browser` — managed Chrome/Helium CDP browser automation
+- **Zero Runtime Dependencies**: Runs directly on Node.js 22+ using native TypeScript stripping.
+
+## Quick Start (macOS)
+
+Requires Node.js `>=22.12` and Xcode Command Line Tools (`xcrun swiftc`).
+
+```bash
+git clone https://github.com/iolmoapp/computerly.git
+cd computerly
+npm run setup
+```
+
+`npm run setup` compiles `native/macos/*.swift`, creates/reuses a persistent local code-signing identity in your login keychain, assembles and signs `~/Applications/Computerly.app`, and registers it with LaunchServices.
+
+### Grant macOS Permissions
+
+Because `Computerly.app` is a dedicated helper bundle (`dev.iolmoapp.computerly`), grant it access once in **System Settings → Privacy & Security**:
+
+1. **Accessibility** — toggle `Computerly` on
+2. **Screen & System Audio Recording** — toggle `Computerly` on
+
+Run `computerly permissions` to pre-register `Computerly.app` in both System Settings panes and inspect live permission status, or `computerly status` to inspect daemon diagnostics.
+
+### MCP Configuration
+
+Add to your MCP client config (e.g. `~/.agents/mcps/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "computerly": {
+      "command": "node",
+      "args": ["--no-warnings", "/path/to/computerly/bin/computerly-mcp.mjs"],
+      "timeout": 75
+    }
+  }
+}
+```
+
+## CLI
+
+- `computerly setup` — compile, sign, and install `~/Applications/Computerly.app`
+- `computerly status` — check daemon status, protocol version, and macOS permissions
+- `computerly permissions` — pre-register `Computerly.app` with TCC and print permission status
+- `computerly mcp` — run the stdio MCP server
+- `computerly build` — build native helper binary (`--arch arm64|x64|universal`)
+
+## Configuration
+
+Optional JSON configuration is loaded from:
+1. `~/.config/computerly/config.json`
+2. `<cwd>/.computerly.json`
+3. Environment overrides:
+   - `COMPUTERLY_BROWSER_USE=true|false`
+   - `COMPUTERLY_HEADLESS=true|false`
+   - `COMPUTERLY_CURSOR_OVERLAY=true|false`
+   - `COMPUTERLY_MANAGED_BROWSER=chrome|helium`
+   - `COMPUTERLY_HELPER_APP_PATH=/custom/path/Computerly.app`
+   - `COMPUTERLY_SOCKET_PATH=/custom/path/bridge.sock`
+   - `COMPUTERLY_CDP_PORT=9222`
+
+## License
+
+MIT License — Copyright (c) 2026 Olmo Pallaroni.
+Portions derived from `pi-computer-use` (Copyright (c) 2026 Zane Chee, MIT License). See [LICENSE](./LICENSE).

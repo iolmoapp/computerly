@@ -1,0 +1,50 @@
+{
+  "name": "computerly",
+  "version": "1.0.0",
+  "description": "Standalone universal MCP server and native macOS Accessibility/ScreenCaptureKit helper for AI agent desktop & browser automation.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Olmo Pallaroni",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iolmoapp/computerly.git"
+  },
+  "bugs": {
+    "url": "https://github.com/iolmoapp/computerly/issues"
+  },
+  "homepage": "https://github.com/iolmoapp/computerly#readme",
+  "keywords": [
+    "mcp",
+    "computer-use",
+    "macos",
+    "desktop-automation",
+    "accessibility",
+    "cdp",
+    "ai-agents"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "bin": {
+    "computerly": "./bin/computerly.mjs",
+    "computerly-mcp": "./bin/computerly-mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "scripts/",
+    "native/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "setup": "node scripts/setup-helper.mjs --allow-build",
+    "build:native": "node scripts/build-native.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.9.3"
+  }
+}
