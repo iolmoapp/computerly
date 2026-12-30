@@ -1,3 +1,4 @@
+import { androidBackend } from "./android/backend.ts";
 import { macosBackend } from "./macos/backend.ts";
 import { isBrowserApp, isChromeFamilyApp, openBrowserLocationWithAppleScript } from "./macos/browser.ts";
 import { ensureMacosReady } from "./macos/permissions.ts";
@@ -50,9 +51,13 @@ class UnsupportedPlatformBackend implements ComputerUsePlatformBackend {
 }
 
 export function platformBackendForRuntime(platform: NodeJS.Platform = process.platform): ComputerUsePlatformBackend {
-	if (platform === "darwin") return macosPlatformBackend;
-	if (platform === "win32") return windowsBackend;
-	if (platform === "linux") return linuxBackend;
+	const override = process.env.COMPUTERLY_PLATFORM?.trim().toLowerCase();
+	if (override === "android" || Boolean(process.env.COMPUTERLY_ANDROID_SERIAL?.trim()) || platform === "android") {
+		return androidBackend;
+	}
+	if (override === "macos" || (!override && platform === "darwin")) return macosPlatformBackend;
+	if (override === "windows" || (!override && platform === "win32")) return windowsBackend;
+	if (override === "linux" || (!override && platform === "linux")) return linuxBackend;
 	return new UnsupportedPlatformBackend(platform);
 }
 

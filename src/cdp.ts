@@ -71,12 +71,15 @@ export class CdpTab {
 	private readonly pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void }>();
 	private consoleBuffer: CdpConsoleEntry[] = [];
 	private loadFired: (() => void) | undefined;
+	private readonly ws: WebSocket;
+	readonly targetId: string;
+	title: string;
 
-	private constructor(
-		private readonly ws: WebSocket,
-		readonly targetId: string,
-		public title: string,
-	) {}
+	private constructor(ws: WebSocket, targetId: string, title: string) {
+		this.ws = ws;
+		this.targetId = targetId;
+		this.title = title;
+	}
 
 	static async connect(wsUrl: string, targetId: string, title: string): Promise<CdpTab> {
 		const ws = new WebSocket(wsUrl);
@@ -95,10 +98,19 @@ export class CdpTab {
 
 			const tab = new CdpTab(ws, targetId, title);
 			ws.onmessage = (event) => tab.handleMessage(String(event.data));
-			ws.onclose = () => tab.rejectAllPending(new Error("CDP connection closed."));
-			ws.onerror = () => tab.rejectAllPending(new Error("CDP connection error."));
-			await tab.send("Runtime.enable");
-			await tab.send("Page.enable");
+			ws.onclose = () => {
+				if (connectedTabs.get(targetId) === tab) connectedTabs.delete(targetId);
+				tab.rejectAllPending(new Error("CDP connection closed."));
+			};
+			ws.onerror = () => {
+				if (connectedTabs.get(targetId) === tab) connectedTabs.delete(targetId);
+				tab.rejectAllPending(new Error("CDP connection error."));
+			};
+			await Promise.all([
+				tab.send("Runtime.enable"),
+				tab.send("Page.enable"),
+				tab.send("Accessibility.enable").catch(() => undefined),
+			]);
 			return tab;
 		} catch (error) {
 			try {
@@ -131,8 +143,17 @@ export class CdpTab {
 		return result?.result?.value;
 	}
 
-	async accessibilityTree(): Promise<unknown[]> {
-		const result = await this.send("Accessibility.getFullAXTree");
+	async accessibilityTree(depth?: number): Promise<unknown[]> {
+		const params = typeof depth === "number" && Number.isFinite(depth) && depth > 0 ? { depth: Math.trunc(depth) } : {};
+		const result = await this.send("Accessibility.getFullAXTree", params);
+		return Array.isArray(result?.nodes) ? result.nodes : [];
+	}
+
+	async queryAccessibilityTree(query: { accessibleName?: string; role?: string }): Promise<unknown[]> {
+		const params: Record<string, unknown> = {};
+		if (query.accessibleName) params.accessibleName = query.accessibleName;
+		if (query.role) params.role = query.role;
+		const result = await this.send("Accessibility.queryAXTree", params);
 		return Array.isArray(result?.nodes) ? result.nodes : [];
 	}
 
@@ -426,54 +447,75 @@ export async function cdpNavigateContext(contextId: string, url: string): Promis
 	})) === true;
 }
 
-export async function cdpEvaluateForContext(contextId: string, expression: string): Promise<CdpEvaluationResult | undefined> {
-	const page = await cdpPageForContext(contextId);
-	if (!page?.webSocketDebuggerUrl) return undefined;
-	const tab = await CdpTab.connect(page.webSocketDebuggerUrl, page.id, page.title);
-	try {
-		return { contextId, value: await tab.evaluate(expression) };
-	} finally {
-		tab.close();
+async function getOrConnectTab(page: CdpPageTarget): Promise<CdpTab> {
+	const existing = connectedTabs.get(page.id);
+	if (existing?.isOpen) {
+		existing.title = page.title;
+		return existing;
 	}
+	let connecting = connectingTabs.get(page.id);
+	if (!connecting) {
+		connecting = CdpTab.connect(page.webSocketDebuggerUrl!, page.id, page.title);
+		connectingTabs.set(page.id, connecting);
+	}
+	let connected: CdpTab;
+	try {
+		connected = await connecting;
+	} finally {
+		connectingTabs.delete(page.id);
+	}
+	connectedTabs.set(page.id, connected);
+	return connected;
+}
+
+export async function cdpEvaluateForContext(contextId: string, expression: string): Promise<CdpEvaluationResult | undefined> {
+	const value = await withCdpContextTab(contextId, async (tab) => await tab.evaluate(expression));
+	if (value === undefined) {
+		const page = await cdpPageForContext(contextId);
+		if (!page?.webSocketDebuggerUrl) return undefined;
+	}
+	return { contextId, value };
 }
 
 export async function cdpSnapshotForContext(contextId: string): Promise<CdpPageSnapshot | undefined> {
 	const page = await cdpPageForContext(contextId);
 	if (!page?.webSocketDebuggerUrl) return undefined;
 
-	const tab = await CdpTab.connect(page.webSocketDebuggerUrl, page.id, page.title);
-	try {
-		const [textValue, nodes] = await Promise.all([
-			tab.evaluate("document.body ? document.body.innerText : ''").catch(() => ""),
-			tab.accessibilityTree().catch(() => []),
-		]);
-		const snapshotId = randomUUID();
-		const { targets, outline } = cdpSnapshotOutline(snapshotId, nodes);
-		return {
-			contextId,
-			snapshotId,
-			targetId: page.id,
-			title: page.title,
-			url: page.url ?? "",
-			capturedAt: Date.now(),
-			text: typeof textValue === "string" ? textValue : String(textValue ?? ""),
-			targets,
-			outline,
-			diagnostics: { cdp: "connected", targetCount: targets.length },
-		};
-	} finally {
-		tab.close();
-	}
+	const tab = await getOrConnectTab(page);
+	const [textValue, nodes] = await Promise.all([
+		tab.evaluate("document.body ? document.body.innerText : ''").catch(() => ""),
+		tab.accessibilityTree().catch(() => []),
+	]);
+	const snapshotId = randomUUID();
+	const { targets, outline } = cdpSnapshotOutline(snapshotId, nodes);
+	return {
+		contextId,
+		snapshotId,
+		targetId: page.id,
+		title: page.title,
+		url: page.url ?? "",
+		capturedAt: Date.now(),
+		text: typeof textValue === "string" ? textValue : String(textValue ?? ""),
+		targets,
+		outline,
+		diagnostics: { cdp: "connected", targetCount: targets.length },
+	};
 }
 
 async function withCdpContextTab<T>(contextId: string, run: (tab: CdpTab) => Promise<T>): Promise<T | undefined> {
 	const page = await cdpPageForContext(contextId);
 	if (!page?.webSocketDebuggerUrl) return undefined;
-	const tab = await CdpTab.connect(page.webSocketDebuggerUrl, page.id, page.title);
+	const tab = await getOrConnectTab(page);
 	try {
 		return await run(tab);
-	} finally {
-		tab.close();
+	} catch (error) {
+		// If the cached socket went stale mid-call, drop it and retry once on a fresh connection.
+		if (!tab.isOpen) {
+			if (connectedTabs.get(page.id) === tab) connectedTabs.delete(page.id);
+			const fresh = await getOrConnectTab(page);
+			return await run(fresh);
+		}
+		throw error;
 	}
 }
 
@@ -503,17 +545,27 @@ function axString(raw: any): string {
 	return typeof value === "string" ? value.trim() : "";
 }
 
-function cdpSnapshotOutline(snapshotId: string, nodes: unknown[]): { targets: CdpSnapshotTarget[]; outline: SerializedOutline } {
+export function cdpSnapshotOutline(snapshotId: string, nodes: unknown[]): { targets: CdpSnapshotTarget[]; outline: SerializedOutline } {
 	const records = new Map<string, any>();
 	for (const raw of nodes as any[]) {
 		const nodeId = String(raw?.nodeId ?? "");
 		if (nodeId) records.set(nodeId, raw);
 	}
 	const targets: CdpSnapshotTarget[] = [];
-	const build = (raw: any, seen: Set<string>): any => {
+	const buildNodes = (raw: any, seen: Set<string>): any[] => {
 		const nodeId = String(raw?.nodeId ?? randomUUID());
-		if (seen.has(nodeId)) return undefined;
+		if (seen.has(nodeId)) return [];
 		seen.add(nodeId);
+		const childIds: string[] = Array.isArray(raw?.childIds) ? raw.childIds.map(String) : [];
+		const builtChildren = childIds
+			.map((id: string) => records.get(id))
+			.filter(Boolean)
+			.flatMap((child: any) => buildNodes(child, seen));
+		// Skip Chromium accessibility-ignored wrapper nodes while promoting any
+		// meaningful descendants (matching screen-reader / ARIA tree normalization).
+		if (raw?.ignored === true) {
+			return builtChildren;
+		}
 		const role = axString(raw?.role);
 		const name = axString(raw?.name);
 		const actions = browserActionsForAxRole(role);
@@ -522,8 +574,7 @@ function cdpSnapshotOutline(snapshotId: string, nodes: unknown[]): { targets: Cd
 		if (actions.length > 0 && name && (!actions.includes("click") || backendNodeId)) {
 			targets.push({ ref: wireRef, source: "browser_ax", role, name, value: axString(raw?.value) || undefined, actions, backendNodeId });
 		}
-		const childIds: string[] = Array.isArray(raw?.childIds) ? raw.childIds.map(String) : [];
-		return {
+		return [{
 			ref: wireRef,
 			role,
 			subrole: "",
@@ -540,11 +591,11 @@ function cdpSnapshotOutline(snapshotId: string, nodes: unknown[]): { targets: Cd
 			canDecrement: false,
 			isTextInput: actions.includes("set_text"),
 			rect: { x: 0, y: 0, w: 0, h: 0 },
-			children: childIds.map((id: string) => records.get(id)).filter(Boolean).map((child: any) => build(child, seen)).filter(Boolean),
-		};
+			children: builtChildren,
+		}];
 	};
 	const roots = (nodes as any[]).filter((raw) => !raw?.parentId || !records.has(String(raw.parentId)));
-	const children = roots.map((root) => build(root, new Set())).filter(Boolean);
+	const children = roots.flatMap((root) => buildNodes(root, new Set()));
 	const rawOutline = children.length === 1 ? children[0] : {
 		ref: `cdp:root:${snapshotId}`,
 		role: "document",

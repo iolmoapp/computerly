@@ -12,6 +12,8 @@ const macosSourcePaths = ["agent_cursor.swift", "bridge.swift"].map((file) =>
 );
 const windowsCrateDir = path.join(rootDir, "native", "windows", "bridge-rs");
 const linuxCrateDir = path.join(rootDir, "native", "linux", "bridge-rs");
+const androidNativeDir = path.join(rootDir, "native", "android");
+const androidCoreSrcDir = path.join(androidNativeDir, "core", "src");
 const linuxTargets = { x64: "x86_64-unknown-linux-gnu", arm64: "aarch64-unknown-linux-gnu" };
 const archTriples = {
 	arm64: "arm64-apple-macosx",
@@ -185,8 +187,121 @@ async function buildLinuxHelper() {
 	await buildLinuxForArch(arch, outputArg ? path.resolve(process.cwd(), outputArg) : defaultLinuxOutputPath(arch));
 }
 
+async function pathExists(p) {
+	try {
+		await fs.access(p);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function resolveJavaBin(tool) {
+	const candidates = [
+		process.env.JAVA_HOME && path.join(process.env.JAVA_HOME, "bin", tool),
+		path.join(os.homedir(), ".local", "tools", "jdk17", "Contents", "Home", "bin", tool),
+		path.join(os.homedir(), ".local", "tools", "jdk21", "Contents", "Home", "bin", tool),
+		"/opt/homebrew/opt/openjdk@17/bin/" + tool,
+		"/opt/homebrew/opt/openjdk/bin/" + tool,
+		"/usr/local/opt/openjdk@17/bin/" + tool,
+		"/usr/bin/" + tool,
+	].filter(Boolean);
+	for (const candidate of candidates) {
+		if (await pathExists(candidate)) return candidate;
+	}
+	return tool;
+}
+
+async function resolveAndroidSdk() {
+	const candidates = [
+		process.env.ANDROID_HOME,
+		process.env.ANDROID_SDK_ROOT,
+		path.join(os.homedir(), "Library", "Android", "sdk"),
+		path.join(os.homedir(), "Android", "Sdk"),
+	].filter(Boolean);
+	for (const sdk of candidates) {
+		if (await pathExists(path.join(sdk, "platforms"))) return sdk;
+	}
+	throw new Error("Android SDK not found. Set ANDROID_HOME or install platforms + build-tools.");
+}
+
+async function latestSubdir(dir) {
+	const entries = await fs.readdir(dir, { withFileTypes: true });
+	const names = entries.filter((e) => e.isDirectory()).map((e) => e.name).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+	if (names.length === 0) throw new Error(`No entries found in ${dir}`);
+	return path.join(dir, names[names.length - 1]);
+}
+
+async function collectJavaFiles(dir) {
+	const out = [];
+	const entries = await fs.readdir(dir, { withFileTypes: true });
+	for (const entry of entries) {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) out.push(...(await collectJavaFiles(full)));
+		else if (entry.name.endsWith(".java")) out.push(full);
+	}
+	return out;
+}
+
+async function buildAndroidHelper() {
+	const sdk = await resolveAndroidSdk();
+	const platformDir = await latestSubdir(path.join(sdk, "platforms"));
+	const buildToolsDir = await latestSubdir(path.join(sdk, "build-tools"));
+	const androidJar = path.join(platformDir, "android.jar");
+	const d8 = path.join(buildToolsDir, "d8");
+	const javac = await resolveJavaBin("javac");
+	const javaHome = path.resolve(path.dirname(javac), "..");
+	const childEnv = { ...process.env, JAVA_HOME: javaHome, PATH: `${path.dirname(javac)}:${process.env.PATH ?? ""}` };
+
+	const runWithEnv = (command, args) =>
+		new Promise((resolve, reject) => {
+			const child = spawn(command, args, { stdio: "inherit", env: childEnv });
+			child.on("error", reject);
+			child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`Command failed (${code}): ${command} ${args.join(" ")}`))));
+		});
+
+	const outDir = path.join(rootDir, "prebuilt", "android");
+	await fs.mkdir(outDir, { recursive: true });
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "computerly-android-build-"));
+	try {
+		// Compile shared core -> prebuilt/android/android-bridge.dex (persistent UiAutomation app_process bridge for USB ADB / Shizuku).
+		// On-device Android AccessibilityService is embedded directly inside Paseolly (com.paseolly.app).
+		const coreClasses = path.join(tmpDir, "core-classes");
+		const coreDexDir = path.join(tmpDir, "core-dex");
+		await fs.mkdir(coreClasses, { recursive: true });
+		await fs.mkdir(coreDexDir, { recursive: true });
+		const coreJava = await collectJavaFiles(androidCoreSrcDir);
+		console.log(`Compiling Android core bridge (${coreJava.length} files)...`);
+		await runWithEnv(javac, ["--release", "11", "-cp", androidJar, "-d", coreClasses, ...coreJava]);
+		const coreClassFiles = await collectFilesByExt(coreClasses, ".class");
+		await runWithEnv(d8, ["--min-api", "26", "--lib", androidJar, "--output", coreDexDir, ...coreClassFiles]);
+		const dexOut = path.join(outDir, "android-bridge.dex");
+		await fs.rm(dexOut, { force: true }).catch(() => undefined);
+		await fs.copyFile(path.join(coreDexDir, "classes.dex"), dexOut);
+		await fs.chmod(dexOut, 0o644);
+		console.log(`Built Android UiAutomation DEX at ${dexOut}`);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+}
+
+async function collectFilesByExt(dir, ext) {
+	const out = [];
+	const entries = await fs.readdir(dir, { withFileTypes: true });
+	for (const entry of entries) {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) out.push(...(await collectFilesByExt(full, ext)));
+		else if (entry.name.endsWith(ext)) out.push(full);
+	}
+	return out;
+}
+
 async function main() {
 	const explicitPlatform = getArg("--platform");
+	if (explicitPlatform === "android" || (!explicitPlatform && process.platform === "android")) {
+		await buildAndroidHelper();
+		return;
+	}
 	if (explicitPlatform === "windows" || (!explicitPlatform && process.platform === "win32")) {
 		await buildWindowsHelper(getArg("--output"));
 		return;

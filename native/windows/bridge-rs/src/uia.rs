@@ -207,7 +207,7 @@ pub fn annotation_can_set_text(signals: &ElementAnnotationSignals) -> bool {
 #[cfg(windows)]
 mod native {
     use serde_json::{json, Value};
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
 
     use super::{
         annotation_can_press, annotation_can_set_text, control_type_to_role,
@@ -225,6 +225,52 @@ mod native {
 
     const MAX_ELEMENTS: usize = 200;
     const MAX_TRUNCATION_SCAN: usize = 1_000;
+
+    /// Build a UIA cache request covering every property needed for outline
+    /// extraction so all fields marshal in a single cross-process COM hop
+    /// (matching screen readers like NVDA / Narrator).
+    fn create_element_cache_request(
+        uia: &IUIAutomation,
+        scope: TreeScope,
+    ) -> Result<IUIAutomationCacheRequest, String> {
+        let request = unsafe {
+            uia.CreateCacheRequest()
+                .map_err(|e| format!("CreateCacheRequest: {e}"))?
+        };
+        unsafe {
+            request
+                .SetTreeScope(scope)
+                .map_err(|e| format!("SetTreeScope: {e}"))?;
+            if let Ok(control_view) = uia.ControlViewCondition() {
+                let _ = request.SetTreeFilter(&control_view);
+            }
+            for prop in [
+                UIA_ControlTypePropertyId,
+                UIA_NamePropertyId,
+                UIA_AutomationIdPropertyId,
+                UIA_ClassNamePropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_IsKeyboardFocusablePropertyId,
+                UIA_IsPasswordPropertyId,
+                UIA_IsInvokePatternAvailablePropertyId,
+                UIA_IsTogglePatternAvailablePropertyId,
+                UIA_IsSelectionItemPatternAvailablePropertyId,
+                UIA_IsExpandCollapsePatternAvailablePropertyId,
+                UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
+                UIA_IsValuePatternAvailablePropertyId,
+                UIA_IsTextPatternAvailablePropertyId,
+                UIA_IsScrollPatternAvailablePropertyId,
+                UIA_ValueValuePropertyId,
+                UIA_ValueIsReadOnlyPropertyId,
+                UIA_LegacyIAccessibleDefaultActionPropertyId,
+            ] {
+                let _ = request.AddProperty(prop);
+            }
+        }
+        Ok(request)
+    }
 
     /// Entry point called from the public stub on cfg(windows).
     pub fn uia_extract(store: &mut RefStore, hwnd: isize) -> Result<Vec<Value>, String> {
@@ -258,14 +304,29 @@ mod native {
         uia: &IUIAutomation,
         root: &IUIAutomationElement,
     ) -> Result<Vec<Value>, String> {
-        let condition = unsafe {
-            uia.CreateTrueCondition()
-                .map_err(|e| format!("CreateTrueCondition: {e}"))?
+        // Fast path 1: fetch the entire ControlView subtree + all properties in
+        // a single cross-process COM call via BuildUpdatedCache(TreeScope_Subtree),
+        // then traverse cached children purely in-memory with zero GetParentElement IPCs.
+        if let Ok(elements) = extract_cached_subtree(store, uia, root) {
+            if !elements.is_empty() {
+                return Ok(elements);
+            }
+        }
+
+        // Fast path 2: FindAllBuildCache with server-side IsOffscreen==false filter
+        // so offscreen elements are discarded in the provider process before marshaling.
+        let onscreen_condition = unsafe {
+            let not_offscreen = VARIANT::from(false);
+            uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &not_offscreen)
+                .or_else(|_| uia.CreateTrueCondition())
+                .map_err(|e| format!("CreateCondition: {e}"))?
         };
+        let cache_request = create_element_cache_request(uia, TreeScope_Element)?;
 
         let found = unsafe {
-            root.FindAll(TreeScope_Subtree, &condition)
-                .map_err(|e| format!("FindAll: {e}"))?
+            root.FindAllBuildCache(TreeScope_Subtree, &onscreen_condition, &cache_request)
+                .or_else(|_| root.FindAll(TreeScope_Subtree, &onscreen_condition))
+                .map_err(|e| format!("FindAllBuildCache: {e}"))?
         };
 
         let count = unsafe {
@@ -290,7 +351,7 @@ mod native {
             let parent_runtime_id = unsafe { walker.GetParentElement(&element).ok() }
                 .and_then(|parent| runtime_id(&parent))
                 .unwrap_or_default();
-            if let Some(json_val) = element_to_json(store, &element, parent_runtime_id) {
+            if let Some(json_val) = element_to_json(store, &element, parent_runtime_id, true) {
                 elements.push(json_val);
             }
         }
@@ -329,8 +390,6 @@ mod native {
                     candidate = Some(parent);
                 }
             }
-            // If the omitted tail is larger than the bounded ancestry scan,
-            // mark the retained extraction root as an honest coarse boundary.
             if count > limit + MAX_TRUNCATION_SCAN {
                 let root_key = runtime_id(root)
                     .unwrap_or_default()
@@ -362,6 +421,65 @@ mod native {
         Ok(elements)
     }
 
+    fn extract_cached_subtree(
+        store: &mut RefStore,
+        uia: &IUIAutomation,
+        root: &IUIAutomationElement,
+    ) -> Result<Vec<Value>, String> {
+        let cache_request = create_element_cache_request(uia, TreeScope_Subtree)?;
+        let cached_root = unsafe {
+            root.BuildUpdatedCache(&cache_request)
+                .map_err(|e| format!("BuildUpdatedCache: {e}"))?
+        };
+        let mut elements: Vec<Value> = Vec::with_capacity(MAX_ELEMENTS.min(64));
+        let mut queue: VecDeque<(IUIAutomationElement, Vec<i32>, Option<usize>)> = VecDeque::new();
+        queue.push_back((cached_root, Vec::new(), None));
+        let mut visited = 0usize;
+
+        while let Some((element, parent_rid, parent_element_index)) = queue.pop_front() {
+            if visited >= MAX_ELEMENTS {
+                if let Some(idx) = parent_element_index {
+                    if let Some(parent_val) = elements.get_mut(idx) {
+                        parent_val["truncated"] = json!(true);
+                    }
+                }
+                continue;
+            }
+            visited += 1;
+
+            let my_rid = runtime_id(&element).unwrap_or_default();
+            let my_index = if let Some(json_val) =
+                element_to_json(store, &element, parent_rid.clone(), true)
+            {
+                let idx = elements.len();
+                elements.push(json_val);
+                Some(idx)
+            } else {
+                parent_element_index
+            };
+
+            let Ok(children) = (unsafe { element.GetCachedChildren() }) else {
+                continue;
+            };
+            let child_count = unsafe { children.Length().unwrap_or(0) }.max(0) as usize;
+            let next_parent_rid = if my_rid.is_empty() { parent_rid } else { my_rid };
+            for i in 0..child_count {
+                if visited + queue.len() >= MAX_ELEMENTS {
+                    if let Some(idx) = my_index {
+                        if let Some(val) = elements.get_mut(idx) {
+                            val["truncated"] = json!(true);
+                        }
+                    }
+                    break;
+                }
+                if let Ok(child) = unsafe { children.GetElement(i as i32) } {
+                    queue.push_back((child, next_parent_rid.clone(), my_index));
+                }
+            }
+        }
+        Ok(elements)
+    }
+
     fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
         let array = unsafe { element.GetRuntimeId().ok()? };
         if array.is_null() {
@@ -385,100 +503,269 @@ mod native {
         Some(values)
     }
 
+    fn cached_bool_property(
+        element: &IUIAutomationElement,
+        property_id: UIA_PROPERTY_ID,
+        use_cache: bool,
+    ) -> Option<bool> {
+        let variant = if use_cache {
+            unsafe {
+                element
+                    .GetCachedPropertyValue(property_id)
+                    .or_else(|_| element.GetCurrentPropertyValue(property_id))
+                    .ok()?
+            }
+        } else {
+            unsafe { element.GetCurrentPropertyValue(property_id).ok()? }
+        };
+        bool::try_from(&variant).ok()
+    }
+
+    fn cached_string_property(
+        element: &IUIAutomationElement,
+        property_id: UIA_PROPERTY_ID,
+        use_cache: bool,
+    ) -> Option<String> {
+        let variant = if use_cache {
+            unsafe { element.GetCachedPropertyValue(property_id).ok()? }
+        } else {
+            unsafe { element.GetCurrentPropertyValue(property_id).ok()? }
+        };
+        BSTR::try_from(&variant).ok().map(|b| b.to_string())
+    }
+
     /// Convert a single UIA element to its JSON representation.
     ///
+    /// When `use_cache` is true, reads all properties from the element's
+    /// pre-fetched `IUIAutomationCacheRequest` with zero cross-process COM calls.
     /// Returns `None` for elements that are offscreen, zero-sized, or
     /// otherwise uninteresting.
     fn element_to_json(
         store: &mut RefStore,
         element: &IUIAutomationElement,
         parent_runtime_id: Vec<i32>,
+        use_cache: bool,
     ) -> Option<Value> {
-        let ctrl_type = unsafe { element.CurrentControlType().ok()? };
-        let role = control_type_to_role(ctrl_type.0 as u32);
-
-        let name = unsafe { element.CurrentName().unwrap_or_default().to_string() };
-        let automation_id = unsafe {
-            element
-                .CurrentAutomationId()
-                .unwrap_or_default()
-                .to_string()
+        let is_offscreen = if use_cache {
+            unsafe {
+                element
+                    .CachedIsOffscreen()
+                    .or_else(|_| element.CurrentIsOffscreen())
+                    .map(|value| value.as_bool())
+                    .unwrap_or(true)
+            }
+        } else {
+            unsafe {
+                element
+                    .CurrentIsOffscreen()
+                    .map(|value| value.as_bool())
+                    .unwrap_or(true)
+            }
         };
-        let runtime_id = runtime_id(element).unwrap_or_default();
-        let class_name = unsafe { element.CurrentClassName().unwrap_or_default().to_string() };
+        if is_offscreen {
+            return None;
+        }
 
         // Bounding rectangle.
-        let rect = unsafe { element.CurrentBoundingRectangle().ok()? };
+        let rect = if use_cache {
+            unsafe {
+                element
+                    .CachedBoundingRectangle()
+                    .or_else(|_| element.CurrentBoundingRectangle())
+                    .ok()?
+            }
+        } else {
+            unsafe { element.CurrentBoundingRectangle().ok()? }
+        };
 
-        // Skip invisible / offscreen elements.
+        // Skip zero-sized elements early.
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
         if w <= 0 || h <= 0 {
             return None;
         }
 
-        let is_offscreen = unsafe {
-            element
-                .CurrentIsOffscreen()
-                .map(|value| value.as_bool())
-                .unwrap_or(true)
+        let ctrl_type = if use_cache {
+            unsafe {
+                element
+                    .CachedControlType()
+                    .or_else(|_| element.CurrentControlType())
+                    .ok()?
+            }
+        } else {
+            unsafe { element.CurrentControlType().ok()? }
         };
-        if is_offscreen {
-            return None;
-        }
+        let role = control_type_to_role(ctrl_type.0 as u32);
+
+        let name = if use_cache {
+            unsafe {
+                element
+                    .CachedName()
+                    .or_else(|_| element.CurrentName())
+                    .unwrap_or_default()
+                    .to_string()
+            }
+        } else {
+            unsafe { element.CurrentName().unwrap_or_default().to_string() }
+        };
+        let automation_id = if use_cache {
+            unsafe {
+                element
+                    .CachedAutomationId()
+                    .or_else(|_| element.CurrentAutomationId())
+                    .unwrap_or_default()
+                    .to_string()
+            }
+        } else {
+            unsafe {
+                element
+                    .CurrentAutomationId()
+                    .unwrap_or_default()
+                    .to_string()
+            }
+        };
+        let runtime_id = runtime_id(element).unwrap_or_default();
+        let class_name = if use_cache {
+            unsafe {
+                element
+                    .CachedClassName()
+                    .or_else(|_| element.CurrentClassName())
+                    .unwrap_or_default()
+                    .to_string()
+            }
+        } else {
+            unsafe { element.CurrentClassName().unwrap_or_default().to_string() }
+        };
 
         // Capabilities.
-        let is_enabled = unsafe {
-            element
-                .CurrentIsEnabled()
-                .map(|value| value.as_bool())
-                .unwrap_or(true)
+        let is_enabled = if use_cache {
+            unsafe {
+                element
+                    .CachedIsEnabled()
+                    .or_else(|_| element.CurrentIsEnabled())
+                    .map(|value| value.as_bool())
+                    .unwrap_or(true)
+            }
+        } else {
+            unsafe {
+                element
+                    .CurrentIsEnabled()
+                    .map(|value| value.as_bool())
+                    .unwrap_or(true)
+            }
         };
-        let is_keyboard_focusable = unsafe {
-            element
-                .CurrentIsKeyboardFocusable()
-                .map(|value| value.as_bool())
+        let is_keyboard_focusable = if use_cache {
+            unsafe {
+                element
+                    .CachedIsKeyboardFocusable()
+                    .or_else(|_| element.CurrentIsKeyboardFocusable())
+                    .map(|value| value.as_bool())
+                    .unwrap_or(false)
+            }
+        } else {
+            unsafe {
+                element
+                    .CurrentIsKeyboardFocusable()
+                    .map(|value| value.as_bool())
+                    .unwrap_or(false)
+            }
+        };
+        let is_password = if use_cache {
+            unsafe {
+                element
+                    .CachedIsPassword()
+                    .or_else(|_| element.CurrentIsPassword())
+                    .map(|value| value.as_bool())
+                    .unwrap_or(false)
+            }
+        } else {
+            unsafe {
+                element
+                    .CurrentIsPassword()
+                    .map(|value| value.as_bool())
+                    .unwrap_or(false)
+            }
+        };
+
+        let has_value_pattern =
+            cached_bool_property(element, UIA_IsValuePatternAvailablePropertyId, use_cache)
+                .unwrap_or(false);
+        let (value, value_read_only) = if !has_value_pattern {
+            (String::new(), None)
+        } else if use_cache {
+            let cached_val = if is_password {
+                String::new()
+            } else {
+                cached_string_property(element, UIA_ValueValuePropertyId, true).unwrap_or_default()
+            };
+            let cached_ro = cached_bool_property(element, UIA_ValueIsReadOnlyPropertyId, true);
+            (cached_val, cached_ro)
+        } else {
+            let value_pattern = unsafe {
+                element
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .ok()
+            };
+            let val = if is_password {
+                String::new()
+            } else {
+                value_pattern
+                    .as_ref()
+                    .and_then(|pattern| unsafe { pattern.CurrentValue().ok() })
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            };
+            let ro = value_pattern
+                .as_ref()
+                .and_then(|pattern| unsafe { pattern.CurrentIsReadOnly().ok() })
+                .map(|read_only| read_only.as_bool());
+            (val, ro)
+        };
+
+        let has_legacy = cached_bool_property(
+            element,
+            UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
+            use_cache,
+        )
+        .unwrap_or(false);
+        let legacy_default_action = if !has_legacy {
+            false
+        } else if use_cache {
+            cached_string_property(element, UIA_LegacyIAccessibleDefaultActionPropertyId, true)
+                .map(|action| !action.trim().is_empty())
                 .unwrap_or(false)
+        } else {
+            legacy_default_action_available(element)
         };
-        let is_password = unsafe {
-            element
-                .CurrentIsPassword()
-                .map(|value| value.as_bool())
-                .unwrap_or(false)
-        };
-        let value_pattern = unsafe {
-            element
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .ok()
-        };
-        let value = value_pattern
-            .as_ref()
-            .and_then(|pattern| unsafe { pattern.CurrentValue().ok() })
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-        let value_read_only = value_pattern
-            .as_ref()
-            .and_then(|pattern| unsafe { pattern.CurrentIsReadOnly().ok() })
-            .map(|read_only| read_only.as_bool());
+
         let signals = ElementAnnotationSignals {
-            invoke: pattern_available(element, UIA_IsInvokePatternAvailablePropertyId),
-            toggle: pattern_available(element, UIA_IsTogglePatternAvailablePropertyId),
-            selection_item: pattern_available(
+            invoke: cached_bool_property(element, UIA_IsInvokePatternAvailablePropertyId, use_cache)
+                .unwrap_or(false),
+            toggle: cached_bool_property(element, UIA_IsTogglePatternAvailablePropertyId, use_cache)
+                .unwrap_or(false),
+            selection_item: cached_bool_property(
                 element,
                 UIA_IsSelectionItemPatternAvailablePropertyId,
-            ),
-            expand_collapse: pattern_available(
+                use_cache,
+            )
+            .unwrap_or(false),
+            expand_collapse: cached_bool_property(
                 element,
                 UIA_IsExpandCollapsePatternAvailablePropertyId,
-            ),
-            legacy_default_action: legacy_default_action_available(element),
-            value: pattern_available(element, UIA_IsValuePatternAvailablePropertyId),
-            text: pattern_available(element, UIA_IsTextPatternAvailablePropertyId),
+                use_cache,
+            )
+            .unwrap_or(false),
+            legacy_default_action,
+            value: has_value_pattern,
+            text: cached_bool_property(element, UIA_IsTextPatternAvailablePropertyId, use_cache)
+                .unwrap_or(false),
             value_read_only,
         };
         let can_press = annotation_can_press(&signals);
         let can_set_value = annotation_can_set_text(&signals);
-        let can_scroll = pattern_available(element, UIA_IsScrollPatternAvailablePropertyId);
+        let can_scroll =
+            cached_bool_property(element, UIA_IsScrollPatternAvailablePropertyId, use_cache)
+                .unwrap_or(false);
 
         let eref = store.insert_element(NativeHandle::new(0));
 
@@ -842,8 +1129,15 @@ mod native {
                 .map_err(|e| format!("CreateTrueCondition: {e}"))?
         };
         let found = unsafe {
-            root.FindAll(TreeScope_Subtree, &condition)
-                .map_err(|e| format!("FindAll: {e}"))?
+            if let Ok(cache_req) = uia.CreateCacheRequest() {
+                let _ = cache_req.SetTreeScope(TreeScope_Element);
+                let _ = cache_req.AddProperty(UIA_AutomationIdPropertyId);
+                root.FindAllBuildCache(TreeScope_Subtree, &condition, &cache_req)
+                    .or_else(|_| root.FindAll(TreeScope_Subtree, &condition))
+            } else {
+                root.FindAll(TreeScope_Subtree, &condition)
+            }
+            .map_err(|e| format!("FindAll: {e}"))?
         };
         let count = unsafe {
             found
@@ -863,7 +1157,8 @@ mod native {
             if !automation_id.is_empty() {
                 let candidate_id = unsafe {
                     element
-                        .CurrentAutomationId()
+                        .CachedAutomationId()
+                        .or_else(|_| element.CurrentAutomationId())
                         .unwrap_or_default()
                         .to_string()
                 };

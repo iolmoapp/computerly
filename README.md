@@ -1,6 +1,6 @@
 # Computerly
 
-Standalone, zero-runtime-dependency **Model Context Protocol (MCP)** server and native macOS Accessibility + ScreenCaptureKit helper (`Computerly.app`) for AI agent desktop and managed CDP browser automation.
+Standalone, zero-runtime-dependency **Model Context Protocol (MCP)** server with native accessibility helpers for **macOS** (`AXUIElement` + `AXUIElementCopyMultipleAttributeValues` + `ScreenCaptureKit`), **Windows** (UIA `IUIAutomationCacheRequest`), **Linux** (AT-SPI2 `Cache.GetItems`), **Android** (`AccessibilityService` APK + persistent `UiAutomation` DEX with TalkBack prefetch batching), and managed CDP browser automation.
 
 Works with any MCP-capable agent harness (Paseo, Pi, Claude Code, Codex, OpenCode, Antigravity, Gem CLI, Cursor, etc.) over standard stdio JSON-RPC.
 
@@ -64,12 +64,27 @@ Add to your MCP client config (e.g. `~/.agents/mcps/mcp.json`):
 - `computerly mcp` — run the stdio MCP server
 - `computerly build` — build native helper binary (`--arch arm64|x64|universal`)
 
+## Android (Embedded in Paseolly & USB ADB)
+
+Computerly ships a shared zero-dependency Android accessibility bridge using Android's TalkBack prefetch batching (`FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST | FLAG_PREFETCH_SIBLINGS`):
+
+1. **On-Device Paseolly (`com.paseolly.app`)** — zero extra APK, zero root, zero USB, zero Shizuku:
+   - Paseolly embeds `ComputerlyAccessibilityService` (`127.0.0.1:17421`), bundles Computerly MCP, and auto-registers `computerly` for all 6 AI providers on startup.
+   - Enable **Paseolly Computerly** once in **Android Settings → Accessibility** (one tap from Paseolly's **Phone Control** card).
+2. **USB / Shizuku (`android-bridge.dex`)**:
+   - Build with `computerly build --platform android` (`prebuilt/android/android-bridge.dex`).
+   - Control a USB-connected phone from macOS/Linux/Windows with `COMPUTERLY_PLATFORM=android COMPUTERLY_ANDROID_MODE=adb computerly mcp` (persistent `UiAutomation` over `app_process` with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`).
+
 ## Configuration
 
 Optional JSON configuration is loaded from:
 1. `~/.config/computerly/config.json`
 2. `<cwd>/.computerly.json`
 3. Environment overrides:
+   - `COMPUTERLY_PLATFORM=macos|windows|linux|android`
+   - `COMPUTERLY_ANDROID_MODE=auto|service|adb|shizuku`
+   - `COMPUTERLY_ANDROID_SERIAL=<adb-serial>`
+   - `COMPUTERLY_ANDROID_HOST=127.0.0.1` / `COMPUTERLY_ANDROID_PORT=17421`
    - `COMPUTERLY_BROWSER_USE=true|false`
    - `COMPUTERLY_HEADLESS=true|false`
    - `COMPUTERLY_CURSOR_OVERLAY=true|false`

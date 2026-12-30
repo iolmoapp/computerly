@@ -37,13 +37,14 @@ function runScript(scriptRelPath, extraArgs) {
 }
 
 function printHelp() {
-	console.log(`computerly v${pkg.version} — standalone desktop & browser automation MCP
+	console.log(`computerly v${pkg.version} — standalone desktop, Android & browser automation MCP
 
 Usage:
   computerly mcp                 Start the stdio MCP server
   computerly setup [args]        Compile, sign, and install ~/Applications/Computerly.app
-  computerly build [args]        Build native helper binary (--arch arm64|x64|universal)
-  computerly status              Show helper app path, daemon diagnostics, and TCC permissions
+  computerly build [args]        Build native helper binary (--platform darwin|windows|linux|android)
+  computerly register-mcp        Register Computerly MCP across Paseo / provider configs (--all for all 6)
+  computerly status              Show helper diagnostics & permissions (macOS or Android)
   computerly permissions         Register Computerly.app in macOS Privacy & Security panes & check status
   computerly restart             Restart the Computerly.app background helper daemon
   computerly --version           Print version`);
@@ -67,8 +68,39 @@ if (cmd === "mcp") {
 	runScript("scripts/setup-helper.mjs", ["--allow-build", ...rest]);
 } else if (cmd === "build") {
 	runScript("scripts/build-native.mjs", rest);
+} else if (cmd === "register-mcp") {
+	runScript("scripts/register-mcp.mjs", rest);
 } else if (cmd === "status" || cmd === "permissions" || cmd === "restart") {
 	registerTsLoader();
+	const isAndroidTarget =
+		process.platform === "android" ||
+		process.env.COMPUTERLY_PLATFORM?.trim().toLowerCase() === "android" ||
+		Boolean(process.env.COMPUTERLY_ANDROID_SERIAL?.trim());
+
+	if (isAndroidTarget && cmd === "status") {
+		const androidMod = await import(pathToFileURL(path.join(pkgRoot, "src", "platform", "android", "helper.ts")).href);
+		const { androidHelper, ANDROID_DEFAULT_HOST, ANDROID_DEFAULT_PORT, ANDROID_DEX_PATH } = androidMod;
+		try {
+			const diag = await androidHelper.command("diagnostics", {}, { timeoutMs: 10_000 });
+			console.log(
+				JSON.stringify(
+					{
+						version: pkg.version,
+						platform: "android",
+						serviceEndpoint: `${ANDROID_DEFAULT_HOST}:${ANDROID_DEFAULT_PORT}`,
+						dexPath: ANDROID_DEX_PATH,
+						diagnostics: diag,
+					},
+					null,
+					2,
+				),
+			);
+		} finally {
+			androidHelper.dispose();
+		}
+		process.exit(0);
+	}
+
 	const helperMod = await import(pathToFileURL(path.join(pkgRoot, "src", "platform", "macos", "helper.ts")).href);
 	const { macosHelper, HELPER_APP_PATH, HELPER_BUNDLE_ID, HELPER_SOCKET_PATH } = helperMod;
 

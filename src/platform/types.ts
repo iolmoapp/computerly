@@ -2,7 +2,7 @@ import type { ToolContext } from "../types.ts";
 import type { LookResponse } from "../outline.ts";
 import type { PermissionStatus } from "../permissions.ts";
 
-export type PlatformName = "macos" | "windows" | "linux";
+export type PlatformName = "macos" | "windows" | "linux" | "android";
 export type NativeInputDelivery = "hid" | "pid";
 export type ActOutcome = "worked" | "didnt" | "unknown";
 /**

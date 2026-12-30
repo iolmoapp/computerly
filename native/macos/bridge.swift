@@ -1486,8 +1486,25 @@ final class Bridge {
 		return CGRect(x: x1, y: y1, width: max(0, x2 - x1), height: max(0, y2 - y1))
 	}
 
+	private static let lookNodeAttributes: [CFString] = [
+		kAXRoleAttribute as CFString,
+		kAXSubroleAttribute as CFString,
+		kAXTitleAttribute as CFString,
+		kAXDescriptionAttribute as CFString,
+		kAXValueAttribute as CFString,
+		"AXIdentifier" as CFString,
+		kAXPositionAttribute as CFString,
+		kAXSizeAttribute as CFString,
+		kAXFocusedAttribute as CFString,
+		kAXChildrenAttribute as CFString,
+	]
+
+	private static let virtualizedContainerRoles: Set<String> = [
+		"AXTable", "AXOutline", "AXList", "AXScrollArea", "AXCollection", "AXBrowser", "AXGrid", "AXTabGroup",
+	]
+
 	private func buildLookOutline(root: AXUIElement, transform: @escaping (CGRect) -> CGRect) -> LookNode {
-		let rootNode = lookNode(element: root, transform: transform, offscreen: false)
+		let (rootNode, rootChildren) = lookNodeWithChildren(element: root, transform: transform, offscreen: false)
 		let nodeLimit = 2000
 		// Apps with slow AX servers (e.g. Outlook) can take >30s to describe; the
 		// client aborts at 33s, so stop walking well before that and return a
@@ -1495,18 +1512,19 @@ final class Bridge {
 		let deadline = Date().addingTimeInterval(20.0)
 		var walked = 1
 		var seen = Set<ObjectIdentifier>([ObjectIdentifier(root)])
-		var queue: [(AXUIElement, LookNode)] = [(root, rootNode)]
+		var queue: [(AXUIElement, LookNode, [AXUIElement])] = [(root, rootNode, rootChildren)]
 		var index = 0
 		while index < queue.count {
-			let (element, node) = queue[index]
+			let (element, node, children) = queue[index]
 			index += 1
-			let children = axElementArray(element, attribute: kAXChildrenAttribute as CFString)
 			if children.isEmpty { continue }
 			if walked >= nodeLimit || Date() >= deadline {
 				node.truncated = true
 				continue
 			}
-			let visibleByKind = visibleChildrenByKind(element)
+			let visibleByKind = Self.virtualizedContainerRoles.contains(node.role)
+				? visibleChildrenByKind(element, role: node.role)
+				: [:]
 			for child in children {
 				if walked >= nodeLimit || Date() >= deadline {
 					node.truncated = true
@@ -1515,11 +1533,14 @@ final class Bridge {
 				let identity = ObjectIdentifier(child)
 				if seen.contains(identity) { continue }
 				seen.insert(identity)
-				let role = stringAttribute(child, attribute: kAXRoleAttribute as CFString) ?? ""
-				let offscreen = childOffscreen(child, role: role, visibleByKind: visibleByKind)
-				let childNode = lookNode(element: child, transform: transform, offscreen: offscreen)
+				let (childNode, grandChildren) = lookNodeWithChildren(
+					element: child,
+					transform: transform,
+					offscreen: false,
+					visibleByKind: visibleByKind
+				)
 				node.children.append(childNode)
-				queue.append((child, childNode))
+				queue.append((child, childNode, grandChildren))
 				walked += 1
 			}
 		}
@@ -1527,60 +1548,99 @@ final class Bridge {
 	}
 
 	private func lookNode(element: AXUIElement, transform: (CGRect) -> CGRect, offscreen: Bool) -> LookNode {
-		let role = stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
-		let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
+		lookNodeWithChildren(element: element, transform: transform, offscreen: offscreen, includeChildren: false).0
+	}
+
+	private func lookNodeWithChildren(
+		element: AXUIElement,
+		transform: (CGRect) -> CGRect,
+		offscreen: Bool,
+		visibleByKind: [String: [AXUIElement]?] = [:],
+		includeChildren: Bool = true
+	) -> (LookNode, [AXUIElement]) {
+		let attrs = includeChildren
+			? copyMultipleAttributes(element, attributes: Self.lookNodeAttributes)
+			: copyMultipleAttributes(element, attributes: Array(Self.lookNodeAttributes.dropLast()))
+		let role = extractString(attrs[kAXRoleAttribute as CFString]) ?? ""
+		let subrole = extractString(attrs[kAXSubroleAttribute as CFString]) ?? ""
+		let title = extractString(attrs[kAXTitleAttribute as CFString]) ?? ""
+		let description = extractString(attrs[kAXDescriptionAttribute as CFString]) ?? ""
+		let identifier = extractString(attrs["AXIdentifier" as CFString]) ?? ""
+		let value = isSecureTextElement(role: role, subrole: subrole) ? "" : (extractString(attrs[kAXValueAttribute as CFString]) ?? "")
+		let screenRect = extractRect(position: attrs[kAXPositionAttribute as CFString], size: attrs[kAXSizeAttribute as CFString]) ?? .zero
+		let focused = extractBool(attrs[kAXFocusedAttribute as CFString]) == true
+		let children = includeChildren ? (extractAXElementArray(attrs[kAXChildrenAttribute as CFString]) ?? []) : []
+
 		let actions = actionNames(element)
+		let actionSet = Set(actions)
 		var valueSettable = DarwinBoolean(false)
 		let valueStatus = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &valueSettable)
 		var focusedSettable = DarwinBoolean(false)
 		let focusedStatus = AXUIElementIsAttributeSettable(element, kAXFocusedAttribute as CFString, &focusedSettable)
 		let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXTextView", "AXSearchField", "AXComboBox", "AXEditableText", "AXSecureTextField"]
-		let title = stringAttribute(element, attribute: kAXTitleAttribute as CFString) ?? ""
-		let description = stringAttribute(element, attribute: kAXDescriptionAttribute as CFString) ?? ""
-		let value = displayValue(element, role: role, subrole: subrole)
-		let screenRect = frameForElement(element) ?? .zero
+		let canScroll = actionSet.contains(axScrollDownAction as String)
+			|| actionSet.contains(axScrollUpAction as String)
+			|| actionSet.contains(axScrollLeftAction as String)
+			|| actionSet.contains(axScrollRightAction as String)
+		let resolvedOffscreen = offscreen || (!visibleByKind.isEmpty && childOffscreen(element, role: role, visibleByKind: visibleByKind))
 		let node = LookNode(
 			element: element,
 			ref: refStore.storeElement(element, snapshot: AXRefStore.Snapshot(
 				role: role,
-				identifier: stringAttribute(element, attribute: "AXIdentifier" as CFString) ?? "",
+				identifier: identifier,
 				label: normalizedLabel([title, description, value].joined(separator: " ")),
 				rect: screenRect
 			)),
 			role: role,
 			subrole: subrole,
-			identifier: stringAttribute(element, attribute: "AXIdentifier" as CFString) ?? "",
+			identifier: identifier,
 			title: title,
 			description: description,
 			value: value,
 			actions: actions,
-			canPress: actions.contains(kAXPressAction as String),
+			canPress: actionSet.contains(kAXPressAction as String),
 			canFocus: focusedStatus == .success && focusedSettable.boolValue,
 			canSetValue: valueStatus == .success && valueSettable.boolValue,
-			canScroll: supportsAnyScrollAction(element),
-			canIncrement: actions.contains(kAXIncrementAction as String),
-			canDecrement: actions.contains(kAXDecrementAction as String),
+			canScroll: canScroll,
+			canIncrement: actionSet.contains(kAXIncrementAction as String),
+			canDecrement: actionSet.contains(kAXDecrementAction as String),
 			isTextInput: textRoles.contains(role),
 			rect: transform(screenRect),
-			focused: boolAttribute(element, attribute: kAXFocusedAttribute as CFString) == true,
-			offscreen: offscreen
+			focused: focused,
+			offscreen: resolvedOffscreen
 		)
 		if node.canScroll {
-			let rows = axElementArray(element, attribute: kAXRowsAttribute as CFString)
-			let visibleRows = axElementArrayIfPresent(element, attribute: kAXVisibleRowsAttribute as CFString)
+			let scrollAttrs = copyMultipleAttributes(element, attributes: [
+				kAXRowsAttribute as CFString,
+				kAXVisibleRowsAttribute as CFString,
+			])
+			let rows = extractAXElementArray(scrollAttrs[kAXRowsAttribute as CFString]) ?? []
+			let visibleRows = extractAXElementArray(scrollAttrs[kAXVisibleRowsAttribute as CFString])
 			if !rows.isEmpty, let visibleRows {
 				node.scrollExtent = ["seen": visibleRows.count, "total": rows.count]
 			}
 		}
-		return node
+		return (node, children)
 	}
 
-	private func visibleChildrenByKind(_ element: AXUIElement) -> [String: [AXUIElement]?] {
-		[
-			"AXRow": axElementArrayIfPresent(element, attribute: kAXVisibleRowsAttribute as CFString),
-			"AXColumn": axElementArrayIfPresent(element, attribute: kAXVisibleColumnsAttribute as CFString),
-			"AXCell": axElementArrayIfPresent(element, attribute: kAXVisibleCellsAttribute as CFString),
-			"*": axElementArrayIfPresent(element, attribute: kAXVisibleChildrenAttribute as CFString),
+	private func visibleChildrenByKind(_ element: AXUIElement, role: String = "") -> [String: [AXUIElement]?] {
+		let queryAttrs: [CFString]
+		if role == "AXTable" || role == "AXOutline" || role == "AXGrid" {
+			queryAttrs = [
+				kAXVisibleRowsAttribute as CFString,
+				kAXVisibleColumnsAttribute as CFString,
+				kAXVisibleCellsAttribute as CFString,
+				kAXVisibleChildrenAttribute as CFString,
+			]
+		} else {
+			queryAttrs = [kAXVisibleChildrenAttribute as CFString]
+		}
+		let attrs = copyMultipleAttributes(element, attributes: queryAttrs)
+		return [
+			"AXRow": extractAXElementArray(attrs[kAXVisibleRowsAttribute as CFString]),
+			"AXColumn": extractAXElementArray(attrs[kAXVisibleColumnsAttribute as CFString]),
+			"AXCell": extractAXElementArray(attrs[kAXVisibleCellsAttribute as CFString]),
+			"*": extractAXElementArray(attrs[kAXVisibleChildrenAttribute as CFString]),
 		]
 	}
 
@@ -2334,20 +2394,29 @@ final class Bridge {
 		_ = ensureRootObserver(pid: pid)
 
 		func matches(_ element: AXUIElement) -> Bool {
-			let candidateRole = self.stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
+			let attrs = self.copyMultipleAttributes(element, attributes: [
+				kAXRoleAttribute as CFString,
+				kAXSubroleAttribute as CFString,
+				kAXTitleAttribute as CFString,
+				kAXDescriptionAttribute as CFString,
+				kAXValueAttribute as CFString,
+			])
+			let candidateRole = self.extractString(attrs[kAXRoleAttribute as CFString]) ?? ""
 			if let role, !role.isEmpty, candidateRole != role { return false }
+			let subrole = self.extractString(attrs[kAXSubroleAttribute as CFString]) ?? ""
+			let value = self.isSecureTextElement(role: candidateRole, subrole: subrole)
+				? ""
+				: (self.extractString(attrs[kAXValueAttribute as CFString]) ?? "")
 			if let text, !text.isEmpty {
-				let subrole = self.stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
 				let haystack = [
-					self.stringAttribute(element, attribute: kAXTitleAttribute as CFString) ?? "",
-					self.stringAttribute(element, attribute: kAXDescriptionAttribute as CFString) ?? "",
-					self.displayValue(element, role: candidateRole, subrole: subrole),
+					self.extractString(attrs[kAXTitleAttribute as CFString]) ?? "",
+					self.extractString(attrs[kAXDescriptionAttribute as CFString]) ?? "",
+					value,
 				].joined(separator: "\n").lowercased()
 				if !haystack.contains(text) { return false }
 			}
 			if let expectedValue, !expectedValue.isEmpty {
-				let subrole = self.stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
-				if self.displayValue(element, role: candidateRole, subrole: subrole).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != expectedValue { return false }
+				if value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != expectedValue { return false }
 			}
 			return true
 		}
@@ -2355,6 +2424,25 @@ final class Bridge {
 		var lastCount = 0
 		repeat {
 			let changeGeneration = rootChangeGeneration(pid: pid)
+			// Fast path: VoiceOver's in-process AXUIElementsForSearchPredicate avoids
+			// walking large trees over IPC when waiting for an element to appear.
+			if !waitForGone && !scopeExact,
+				let predicateMatches = self.searchElementsWithPredicate(root: rootElement, role: role, text: text),
+				let match = predicateMatches.first(where: { matches($0) })
+			{
+				let candidateRole = self.stringAttribute(match, attribute: kAXRoleAttribute as CFString) ?? ""
+				let insideWebArea = self.hasAncestorRole(match, role: "AXWebArea")
+				let isBrowser = isBrowser(pid: pid)
+				return [
+					"found": true,
+					"target": self.elementPayload(
+						element: match,
+						key: "target",
+						source: self.axSource(role: candidateRole, insideWebArea: insideWebArea, isBrowser: isBrowser, containsWebArea: insideWebArea)
+					),
+					"nodeCount": predicateMatches.count,
+				]
+			}
 			let collected = collectDescendantsWithContext(startingAt: rootElement, maxDepth: 12, maxNodes: 2000)
 			let descendants = scopeExact ? Array(collected.prefix(1)) : collected
 			lastCount = descendants.count
@@ -2365,7 +2453,7 @@ final class Bridge {
 				}
 				let candidateRole = self.stringAttribute(match.element, attribute: kAXRoleAttribute as CFString) ?? ""
 				let isBrowser = isBrowser(pid: pid)
-				let containsWebArea = descendants.contains { self.stringAttribute($0.element, attribute: kAXRoleAttribute as CFString) == "AXWebArea" }
+				let containsWebArea = descendants.contains { $0.insideWebArea }
 				return [
 					"found": true,
 					"target": self.elementPayload(
@@ -2383,6 +2471,52 @@ final class Bridge {
 		} while Date() < deadline
 
 		return ["found": false, "timedOut": true, "nodeCount": lastCount]
+	}
+
+	private func searchKeyForRole(_ role: String?) -> String? {
+		guard let role, !role.isEmpty else { return nil }
+		switch role {
+		case "AXButton": return "AXButtonSearchKey"
+		case "AXCheckBox": return "AXCheckBoxSearchKey"
+		case "AXRadioButton": return "AXRadioButtonSearchKey"
+		case "AXLink": return "AXLinkSearchKey"
+		case "AXHeading": return "AXHeadingSearchKey"
+		case "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox": return "AXTextFieldSearchKey"
+		case "AXStaticText": return "AXStaticTextSearchKey"
+		case "AXImage": return "AXGraphicSearchKey"
+		case "AXTable": return "AXTableSearchKey"
+		case "AXList": return "AXListSearchKey"
+		default: return nil
+		}
+	}
+
+	private func searchElementsWithPredicate(root: AXUIElement, role: String?, text: String?) -> [AXUIElement]? {
+		let searchKey = searchKeyForRole(role)
+		guard searchKey != nil || (text?.isEmpty == false) else { return nil }
+		var predicate: [String: Any] = [
+			"AXDirection": "AXDirectionNext",
+			"AXResultsLimit": 32,
+			"AXImmediateDescendantsOnly": false,
+		]
+		if let searchKey {
+			predicate["AXSearchKey"] = searchKey
+		} else {
+			predicate["AXSearchKey"] = "AXAnyTypeSearchKey"
+		}
+		if let text, !text.isEmpty {
+			predicate["AXSearchText"] = text
+		}
+		var result: CFTypeRef?
+		let status = AXUIElementCopyParameterizedAttributeValue(
+			root,
+			"AXUIElementsForSearchPredicate" as CFString,
+			predicate as CFDictionary,
+			&result
+		)
+		guard status == .success, let result else { return nil }
+		if let elements = result as? [AXUIElement] { return elements }
+		if let anyArray = result as? [AnyObject] { return anyArray.compactMap(asAXElement) }
+		return nil
 	}
 
 	private func hitTestElement(at point: CGPoint) -> AXUIElement? {
@@ -2535,12 +2669,16 @@ final class Bridge {
 			let identity = ObjectIdentifier(element)
 			if seen.contains(identity) { continue }
 			seen.insert(identity)
-			let role = stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
+			let attrs = depth < maxDepth
+				? copyMultipleAttributes(element, attributes: [kAXRoleAttribute as CFString, kAXChildrenAttribute as CFString])
+				: copyMultipleAttributes(element, attributes: [kAXRoleAttribute as CFString])
+			let role = extractString(attrs[kAXRoleAttribute as CFString]) ?? ""
 			let insideWebArea = parentInsideWebArea || role == "AXWebArea"
 			output.append(AXDescendant(element: element, depth: depth, insideWebArea: insideWebArea, axVisible: inheritedVisible))
 			if depth >= maxDepth { continue }
-			let children = axElementArray(element, attribute: kAXChildrenAttribute as CFString)
-			let visibleChildren = visibleAXChildren(element)
+			let children = extractAXElementArray(attrs[kAXChildrenAttribute as CFString]) ?? []
+			if children.isEmpty { continue }
+			let visibleChildren = Self.virtualizedContainerRoles.contains(role) ? visibleAXChildren(element) : nil
 			for child in children {
 				if queue.count >= nodeLimit { break }
 				let childVisible = inheritedVisible && (visibleChildren.map { set in set.contains { self.sameElement($0, child) } } ?? true)
@@ -2557,7 +2695,8 @@ final class Bridge {
 			kAXVisibleColumnsAttribute as CFString,
 			kAXVisibleCellsAttribute as CFString,
 		]
-		let visible = attributes.flatMap { axElementArray(element, attribute: $0) }
+		let attrs = copyMultipleAttributes(element, attributes: attributes)
+		let visible = attributes.flatMap { extractAXElementArray(attrs[$0]) ?? [] }
 		return visible.isEmpty ? nil : visible
 	}
 
@@ -2577,21 +2716,33 @@ final class Bridge {
 	}
 
 	private func frameForElement(_ element: AXUIElement) -> CGRect? {
-		let origin = pointAttribute(element, attribute: kAXPositionAttribute as CFString)
-		let size = sizeAttribute(element, attribute: kAXSizeAttribute as CFString)
-		guard let origin, let size, size.width > 0, size.height > 0 else { return nil }
-		return CGRect(origin: origin, size: size)
+		let attrs = copyMultipleAttributes(element, attributes: [
+			kAXPositionAttribute as CFString,
+			kAXSizeAttribute as CFString,
+		])
+		return extractRect(position: attrs[kAXPositionAttribute as CFString], size: attrs[kAXSizeAttribute as CFString])
 	}
 
 	private func elementPayload(element: AXUIElement, key: String, score: Double? = nil, source: String? = nil, axVisible: Bool = true) -> [String: Any] {
-		let role = stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
-		let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
-		let title = stringAttribute(element, attribute: kAXTitleAttribute as CFString) ?? ""
-		let description = stringAttribute(element, attribute: kAXDescriptionAttribute as CFString) ?? ""
-		let identifier = stringAttribute(element, attribute: "AXIdentifier" as CFString) ?? ""
-		let value = displayValue(element, role: role, subrole: subrole)
-		let frame = frameForElement(element)
-		let parentFrame = copyAttribute(element, attribute: kAXParentAttribute as CFString).flatMap(asAXElement).flatMap(frameForElement)
+		let attrs = copyMultipleAttributes(element, attributes: [
+			kAXRoleAttribute as CFString,
+			kAXSubroleAttribute as CFString,
+			kAXTitleAttribute as CFString,
+			kAXDescriptionAttribute as CFString,
+			"AXIdentifier" as CFString,
+			kAXValueAttribute as CFString,
+			kAXPositionAttribute as CFString,
+			kAXSizeAttribute as CFString,
+			kAXParentAttribute as CFString,
+		])
+		let role = extractString(attrs[kAXRoleAttribute as CFString]) ?? ""
+		let subrole = extractString(attrs[kAXSubroleAttribute as CFString]) ?? ""
+		let title = extractString(attrs[kAXTitleAttribute as CFString]) ?? ""
+		let description = extractString(attrs[kAXDescriptionAttribute as CFString]) ?? ""
+		let identifier = extractString(attrs["AXIdentifier" as CFString]) ?? ""
+		let value = isSecureTextElement(role: role, subrole: subrole) ? "" : (extractString(attrs[kAXValueAttribute as CFString]) ?? "")
+		let frame = extractRect(position: attrs[kAXPositionAttribute as CFString], size: attrs[kAXSizeAttribute as CFString])
+		let parentFrame = attrs[kAXParentAttribute as CFString].flatMap(asAXElement).flatMap(frameForElement)
 		let centerX = frame.map { $0.midX } ?? 0
 		let centerY = frame.map { $0.midY } ?? 0
 		var valueSettable = DarwinBoolean(false)
@@ -2599,7 +2750,12 @@ final class Bridge {
 		var focusedSettable = DarwinBoolean(false)
 		let focusedStatus = AXUIElementIsAttributeSettable(element, kAXFocusedAttribute as CFString, &focusedSettable)
 		let actions = actionNames(element)
+		let actionSet = Set(actions)
 		let canSetValue = valueStatus == .success && valueSettable.boolValue
+		let canScroll = actionSet.contains(axScrollDownAction as String)
+			|| actionSet.contains(axScrollUpAction as String)
+			|| actionSet.contains(axScrollLeftAction as String)
+			|| actionSet.contains(axScrollRightAction as String)
 		let textRoles: Set<String> = [
 			"AXTextField", "AXTextArea", "AXTextView", "AXSearchField", "AXComboBox", "AXEditableText", "AXSecureTextField",
 		]
@@ -2616,10 +2772,10 @@ final class Bridge {
 			"isTextInput": textRoles.contains(role),
 			"canSetValue": canSetValue,
 			"canFocus": focusedStatus == .success && focusedSettable.boolValue,
-			"canPress": actions.contains(kAXPressAction as String),
-			"canScroll": supportsAnyScrollAction(element),
-			"canIncrement": actions.contains(kAXIncrementAction as String),
-			"canDecrement": actions.contains(kAXDecrementAction as String),
+			"canPress": actionSet.contains(kAXPressAction as String),
+			"canScroll": canScroll,
+			"canIncrement": actionSet.contains(kAXIncrementAction as String),
+			"canDecrement": actionSet.contains(kAXDecrementAction as String),
 			"axVisible": axVisible,
 			"x": centerX,
 			"y": centerY,
@@ -2783,6 +2939,85 @@ final class Bridge {
 		let status = AXUIElementCopyAttributeValue(element, attribute, &value)
 		guard status == .success else { return nil }
 		return value
+	}
+
+	private func copyMultipleAttributes(_ element: AXUIElement, attributes: [CFString]) -> [CFString: AnyObject] {
+		var values: CFArray?
+		let status = AXUIElementCopyMultipleAttributeValues(
+			element,
+			attributes as CFArray,
+			AXCopyMultipleAttributeOptions(rawValue: 0),
+			&values
+		)
+		guard status == .success, let array = values as? [AnyObject], array.count == attributes.count else {
+			var fallback: [CFString: AnyObject] = [:]
+			for attribute in attributes {
+				if let value = copyAttribute(element, attribute: attribute) {
+					fallback[attribute] = value
+				}
+			}
+			return fallback
+		}
+		var result: [CFString: AnyObject] = [:]
+		result.reserveCapacity(attributes.count)
+		for (index, attribute) in attributes.enumerated() {
+			let raw = array[index]
+			let cfValue = raw as CFTypeRef
+			if CFGetTypeID(cfValue) == CFNullGetTypeID() { continue }
+			if CFGetTypeID(cfValue) == AXValueGetTypeID() {
+				let axValue = unsafeBitCast(cfValue, to: AXValue.self)
+				if AXValueGetType(axValue) == .axError { continue }
+			}
+			result[attribute] = raw
+		}
+		return result
+	}
+
+	private func extractString(_ value: AnyObject?) -> String? {
+		value as? String
+	}
+
+	private func extractBool(_ value: AnyObject?) -> Bool? {
+		guard let value else { return nil }
+		if let boolValue = value as? Bool { return boolValue }
+		if let number = value as? NSNumber { return number.boolValue }
+		return nil
+	}
+
+	private func extractPoint(_ value: AnyObject?) -> CGPoint? {
+		guard let value else { return nil }
+		let cfValue = value as CFTypeRef
+		guard CFGetTypeID(cfValue) == AXValueGetTypeID() else { return nil }
+		let axValue = unsafeBitCast(cfValue, to: AXValue.self)
+		guard AXValueGetType(axValue) == .cgPoint else { return nil }
+		var point = CGPoint.zero
+		guard AXValueGetValue(axValue, .cgPoint, &point) else { return nil }
+		return point
+	}
+
+	private func extractSize(_ value: AnyObject?) -> CGSize? {
+		guard let value else { return nil }
+		let cfValue = value as CFTypeRef
+		guard CFGetTypeID(cfValue) == AXValueGetTypeID() else { return nil }
+		let axValue = unsafeBitCast(cfValue, to: AXValue.self)
+		guard AXValueGetType(axValue) == .cgSize else { return nil }
+		var size = CGSize.zero
+		guard AXValueGetValue(axValue, .cgSize, &size) else { return nil }
+		return size
+	}
+
+	private func extractRect(position: AnyObject?, size: AnyObject?) -> CGRect? {
+		guard let origin = extractPoint(position), let dimensions = extractSize(size), dimensions.width > 0, dimensions.height > 0 else {
+			return nil
+		}
+		return CGRect(origin: origin, size: dimensions)
+	}
+
+	private func extractAXElementArray(_ value: AnyObject?) -> [AXUIElement]? {
+		guard let value else { return nil }
+		if let array = value as? [AXUIElement] { return array }
+		if let anyArray = value as? [AnyObject] { return anyArray.compactMap(asAXElement) }
+		return []
 	}
 
 	private func boolAttribute(_ element: AXUIElement, attribute: CFString) -> Bool? {
