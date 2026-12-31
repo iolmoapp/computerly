@@ -30,6 +30,7 @@
     "computerly-mcp": "./bin/computerly-mcp.mjs"
   },
   "files": [
+    "assets/",
     "bin/",
     "src/",
     "scripts/",

@@ -1,6 +1,14 @@
-# Computerly
+<p align="center">
+  <img src="assets/icon.png" alt="Computerly" width="96" height="96" />
+</p>
 
-Standalone, zero-runtime-dependency **Model Context Protocol (MCP)** server with native accessibility helpers for **macOS** (`AXUIElement` + `AXUIElementCopyMultipleAttributeValues` + `ScreenCaptureKit`), **Windows** (UIA `IUIAutomationCacheRequest`), **Linux** (AT-SPI2 `Cache.GetItems`), **Android** (`AccessibilityService` APK + persistent `UiAutomation` DEX with TalkBack prefetch batching), and managed CDP browser automation.
+<h1 align="center">Computerly</h1>
+
+<p align="center">
+  Standalone, zero-runtime-dependency <strong>Model Context Protocol (MCP)</strong> server with native accessibility helpers for <strong>macOS</strong> (<code>AXUIElement</code> + <code>AXUIElementCopyMultipleAttributeValues</code> + <code>ScreenCaptureKit</code>), <strong>Windows</strong> (UIA <code>IUIAutomationCacheRequest</code>), <strong>Linux</strong> (AT-SPI2 <code>Cache.GetItems</code>), <strong>Android</strong> (<code>AccessibilityService</code> APK + persistent <code>UiAutomation</code> DEX with TalkBack prefetch batching), and managed CDP browser automation.
+</p>
+
+![Computerly Hero](assets/hero.png)
 
 Works with any MCP-capable agent harness (Paseo, Pi, Claude Code, Codex, OpenCode, Antigravity, Gem CLI, Cursor, etc.) over standard stdio JSON-RPC.
 
